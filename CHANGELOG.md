@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.31.0] - 2026-12-01
 
 ### Dependencies
 - Re-pinned third-party packages: `Microsoft.Windows.CsWin32` 0.3.369 -> 0.3.371, `SharpHook` 8.0.1 -> 8.0.3, `SkiaSharp` 4.155.0 -> 4.158.0.
