@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Dependencies
+- Re-pinned third-party packages: `Microsoft.Extensions.DependencyInjection.Abstractions` 11.0.0 -> 11.0.1, `Microsoft.Extensions.Hosting` 11.0.0 -> 11.0.1, `ModelContextProtocol` 2.4.0 -> 2.4.1.
+
 ## [0.31.0] - 2026-12-01
 
 ### Dependencies
