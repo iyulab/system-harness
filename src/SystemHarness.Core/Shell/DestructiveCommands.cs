@@ -196,7 +196,7 @@ internal static class DestructiveCommands
 
     private static bool IsCmdDelete(string name) => name.ToUpperInvariant() is "DEL" or "ERASE" or "RD" or "RMDIR";
 
-    // /s, /s/q, /q/s, and glued to a wildcard: *.tmp/s. A path with forward slashes (c:/data/s) is not a switch.
+    // /s, /s/q, /q/s, and glued to a wildcard: *.tmp/s. A path with forward slashes (c:/logs/s) is not a switch.
     private static bool IsCmdRecurse(string word)
     {
         var switches = word.StartsWith('/') ? word : word.LastIndexOf('*') is >= 0 and var star ? word[star..] : string.Empty;
