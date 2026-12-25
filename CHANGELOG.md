@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.32.0] - 2026-12-25
 
 ### Added
 - **The MCP server's operator can forbid commands or ask for approval.** `--deny=<names>` refuses categories or commands (`denied_by_operator`); `--require-approval=<names>` lets each call run once after the user approved its request file (`approval_required`, `approval_denied`). Both cover reads as well as actions, never the `safety` commands, and an unknown name stops the start.
