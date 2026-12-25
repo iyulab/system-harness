@@ -11,6 +11,7 @@ public sealed class CommandPolicy
     private readonly object _lock = new();
     private readonly List<Regex> _blockedPatterns = [];
     private readonly HashSet<string> _blockedPrograms = new(StringComparer.OrdinalIgnoreCase);
+    private bool _blocksDestructiveForms;
 
     /// <summary>
     /// Creates an empty policy (all commands allowed).
@@ -20,10 +21,12 @@ public sealed class CommandPolicy
     /// <summary>
     /// Blocks commands matching the given regex pattern.
     /// </summary>
-    public CommandPolicy BlockPattern(string pattern)
+    public CommandPolicy BlockPattern(string pattern) => Block(new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled));
+
+    private CommandPolicy Block(Regex pattern)
     {
         lock (_lock)
-            _blockedPatterns.Add(new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled));
+            _blockedPatterns.Add(pattern);
         return this;
     }
 
@@ -38,31 +41,26 @@ public sealed class CommandPolicy
     }
 
     /// <summary>
-    /// Returns a pre-built policy blocking common destructive operations.
-    /// Blocks: format, mkfs, rm -rf, del /s, shutdown, reboot, diskpart,
-    /// registry deletion, and recursive force-delete patterns.
+    /// Returns a pre-built policy against common destructive commands: formatting and partitioning (<c>format</c>,
+    /// <c>diskpart</c>, <c>mkfs</c>, <c>fdisk</c>, <c>Format-Volume</c>, <c>Clear-Disk</c>, ...), shutdown and restart,
+    /// recursive deletion (<c>del /s</c>, <c>rd /s</c>, <c>rm -r</c>, <c>Remove-Item -Recurse</c> and their aliases, with
+    /// the switches in any order), registry deletion, and writes to a raw disk.
     /// </summary>
+    /// <remarks>
+    /// The commands of a line are parsed, so text a command only carries in quotes (a commit message, a search pattern) is
+    /// not read as a command. The policy guards against mistakes; it is not a security boundary: a program can delete files
+    /// without naming any of these commands.
+    /// </remarks>
     public static CommandPolicy CreateDefault()
     {
-        return new CommandPolicy()
-            // Destructive disk/partition commands
-            .BlockProgram("format")
-            .BlockProgram("mkfs")
-            .BlockProgram("diskpart")
-            .BlockProgram("fdisk")
-            // System shutdown/reboot
-            .BlockProgram("shutdown")
-            .BlockProgram("reboot")
-            // Dangerous patterns
-            .BlockPattern(@"rm\s+(-\w*f\w*\s+)*-\w*r|rm\s+(-\w*r\w*\s+)*-\w*f")  // rm -rf variants
-            .BlockPattern(@"rm\s+-rf\s+/\s*$")           // rm -rf /
-            .BlockPattern(@"del\s+/[sS]")                // del /s (recursive delete)
-            .BlockPattern(@"rd\s+/[sS]\s+/[qQ]")         // rd /s /q (recursive remove dir)
-            .BlockPattern(@"reg\s+delete")                // registry deletion
-            .BlockPattern(@":\(\)\{.*\|.*\};:")           // fork bomb
-            .BlockPattern(@">\s*/dev/sd[a-z]")            // write to raw disk
-            .BlockPattern(@"dd\s+.*of=/dev/")             // dd to device
-            .BlockPattern(@"mkfs\.");                     // filesystem format
+        var policy = new CommandPolicy { _blocksDestructiveForms = true }
+            .Block(new Regex(@":\(\)\{.*\|.*\};:", RegexOptions.NonBacktracking))                               // fork bomb
+            .Block(new Regex(@">\s*/dev/sd[a-z]", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking));    // write to raw disk
+
+        foreach (var program in DestructiveCommands.Programs)
+            policy.BlockProgram(program);
+
+        return policy;
     }
 
     /// <summary>
@@ -72,39 +70,137 @@ public sealed class CommandPolicy
     internal string? CheckViolation(string program, string? arguments)
     {
         arguments ??= string.Empty;
-        var programName = Path.GetFileNameWithoutExtension(program);
 
         lock (_lock)
         {
-            if (_blockedPrograms.Contains(programName))
-                return $"Program '{programName}' is blocked by command policy.";
+            // The program is quoted so that a path with spaces stays one word.
+            return CheckPatterns($"{program} {arguments}")
+                   ?? CheckText($"\"{program}\" {arguments}", ShellSyntax.Arguments, depth: 0);
+        }
+    }
 
-            var fullCommand = $"{program} {arguments}";
+    /// <summary>
+    /// Checks a line that <c>cmd.exe /C</c> runs.
+    /// </summary>
+    /// <returns>Null if allowed; violation message if blocked.</returns>
+    internal string? CheckLine(string line)
+    {
+        lock (_lock)
+            return CheckPatterns(line) ?? CheckPatterns($"cmd.exe /C {line}") ?? CheckCmd(line, depth: 1);
+    }
 
-            foreach (var pattern in _blockedPatterns)
-            {
-                if (pattern.IsMatch(fullCommand))
-                    return $"Command matches blocked pattern: {pattern}";
-            }
-
-            // A shell host runs part of its arguments as further commands ("cmd /c dir & shutdown /s"), so every
-            // program-like token of that part is checked too. Only that part: the arguments a host hands to a script
-            // ("pwsh -File run.ps1 format", "bash run.sh shutdown") are the script's data, never run as commands.
-            if (CommandPayload(programName, arguments) is { } payload)
-            {
-                foreach (var token in payload.Split(CommandSeparators, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (token[0] is '/' or '-')
-                        continue;
-
-                    var nested = Path.GetFileNameWithoutExtension(token);
-                    if (_blockedPrograms.Contains(nested))
-                        return $"Program '{nested}' is blocked by command policy.";
-                }
-            }
+    private string? CheckPatterns(string text)
+    {
+        foreach (var pattern in _blockedPatterns)
+        {
+            if (pattern.IsMatch(text))
+                return $"Command matches blocked pattern: {pattern}";
         }
 
         return null;
+    }
+
+    // A command inside a command inside a command: deeper than anyone writes by hand.
+    private const int MaxDepth = 8;
+
+    private string? CheckText(string text, ShellSyntax syntax, int depth)
+    {
+        if (depth > MaxDepth)
+            return "Command is nested too deeply for the command policy to read.";
+
+        // "dir -Recurse | Remove-Item": the switch sits on the command that feeds the deletion.
+        var fedRecursively = false;
+        foreach (var command in ShellCommandLine.Split(text, syntax))
+        {
+            if (!command.Piped)
+                fedRecursively = false;
+
+            if (CheckCommand(command, syntax, fedRecursively, depth) is { } violation)
+                return violation;
+
+            fedRecursively |= DestructiveCommands.IsRecursiveListing(command.Words);
+        }
+
+        return null;
+    }
+
+    private string? CheckCommand(SimpleCommand command, ShellSyntax syntax, bool fedRecursively, int depth)
+    {
+        var words = command.Words;
+
+        // Where a program is named: the first word, and after a word that runs the command following it ("start",
+        // "sudo", "if exist x"). Anywhere else a bare name is an argument ("dotnet format").
+        for (var at = 0; at >= 0; at = DestructiveCommands.NextCommand(words, at))
+        {
+            var word = words[at];
+            var name = DestructiveCommands.NameOf(word.Text);
+
+            if (_blockedPrograms.Contains(name))
+                return $"Program '{name}' is blocked by command policy.";
+
+            if (Describe(name, at, fedRecursively) is { } what)
+                return what;
+
+            // Whole command text in quotes: cmd /c "rd /s x", iex "..."
+            if (word.Quoted && depth > 0 && word.Text.Any(char.IsWhiteSpace)
+                && CheckText(word.Text, syntax, depth + 1) is { } inner)
+                return inner;
+
+            if (ShellHosts.Contains(name)
+                && CheckHost(name, $"{DestructiveCommands.GluedSwitches(word.Text)} {command.From(at + 1)}".Trim(), depth) is { } nested)
+                return nested;
+        }
+
+        // A deletion is recognised by its name and switches together, so it is looked for at every bare word: the word
+        // before it may run it ("docker run x rm -rf /data") without this list knowing.
+        var ownSubcommand = false;
+        var passed = false;
+        for (var i = 1; i < words.Count; i++)
+        {
+            ownSubcommand = !DestructiveCommands.PassesACommand(words[i - 1].Text)
+                            && (ownSubcommand || (!passed && DestructiveCommands.HasOwnRemove(words[i - 1].Text)));
+            passed |= DestructiveCommands.PassesACommand(words[i - 1].Text);
+
+            if (!words[i].Quoted && !ownSubcommand
+                && Describe(DestructiveCommands.NameOf(words[i].Text), i, fedRecursively: false) is { } what)
+                return what;
+        }
+
+        return null;
+
+        string? Describe(string name, int index, bool fedRecursively) =>
+            _blocksDestructiveForms && DestructiveCommands.Describe(name, words, index, syntax, fedRecursively) is { } what
+                ? $"{what} is blocked by command policy."
+                : null;
+    }
+
+    // A shell host runs part of its arguments as further commands ("cmd /c dir & shutdown /s"). Only that part: the
+    // arguments a host hands to a script ("pwsh -File run.ps1 format", "bash run.sh shutdown") are the script's data.
+    private string? CheckHost(string name, string arguments, int depth)
+    {
+        if (CommandPayload(name, arguments) is not { } payload)
+            return null;
+
+        return name.ToUpperInvariant() switch
+        {
+            "CMD" => CheckCmd(payload, depth + 1),
+            // PowerShell joins the words it was given, without the quotes that carried them.
+            "PWSH" or "POWERSHELL" => CheckText(ShellCommandLine.Unquote(payload), ShellSyntax.PowerShell, depth + 1),
+            _ => CheckText(payload, ShellSyntax.Posix, depth + 1),
+        };
+    }
+
+    private string? CheckCmd(string payload, int depth)
+    {
+        if (CheckText(payload, ShellSyntax.Cmd, depth) is { } violation)
+            return violation;
+
+        // cmd removes the first quote and the last one around its command: cmd /c ""a b.exe" & rd /s x"
+        var trimmed = payload.Trim();
+        var last = trimmed.LastIndexOf('"');
+        return trimmed.StartsWith('"') && last > 0
+            ? CheckText(trimmed[1..last] + trimmed[(last + 1)..], ShellSyntax.Cmd, depth)
+            : null;
     }
 
     /// <summary>
@@ -126,8 +222,55 @@ public sealed class CommandPolicy
             return PosixShellPayload(arguments);
         }
 
-        // cmd re-parses everything after /c or /k (& | && ||), and wsl runs its arguments as a Linux command line
-        return ShellHosts.Contains(programName) ? arguments : null;
+        // cmd re-parses everything after /c or /k (& | && ||)
+        if (programName.Equals("cmd", StringComparison.OrdinalIgnoreCase))
+            return CmdPayload(arguments);
+
+        // wsl and ssh run what follows their options (and ssh's host) as a command line
+        if (programName.Equals("wsl", StringComparison.OrdinalIgnoreCase))
+            return AfterOptions(arguments, ["-d", "--distribution", "-u", "--user", "--cd", "--shell-type"], operands: 0);
+
+        return programName.Equals("ssh", StringComparison.OrdinalIgnoreCase)
+            ? AfterOptions(arguments, ["-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"], operands: 1)
+            : null;
+    }
+
+    private static string CmdPayload(string arguments)
+    {
+        foreach (var (text, start) in Tokenize(arguments))
+        {
+            if (text.Length < 2 || text[0] != '/')
+                break;
+
+            // Switches may be glued: /d/c
+            for (var i = 0; i + 1 < text.Length; i++)
+            {
+                if (text[i] == '/' && text[i + 1] is ('c' or 'C' or 'k' or 'K'))
+                    return arguments[(start + i + 2)..];
+            }
+        }
+
+        return arguments;
+    }
+
+    private static string? AfterOptions(string arguments, string[] valueOptions, int operands)
+    {
+        var tokens = Tokenize(arguments);
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            var (text, start) = tokens[i];
+            if (text.StartsWith('-') || text == "~")
+            {
+                if (valueOptions.Contains(text, StringComparer.Ordinal))
+                    i++;
+            }
+            else if (operands-- <= 0)
+            {
+                return arguments[start..];
+            }
+        }
+
+        return null;
     }
 
     // pwsh/powershell: -Command (-c) and -EncodedCommand (-e/-ec) carry commands; -File (-f) names a script and what
@@ -148,10 +291,11 @@ public sealed class CommandPolicy
                 if (IsAbbreviation(name, "EncodedCommand", 1) || name.Equals("ec", StringComparison.OrdinalIgnoreCase))
                     return i + 1 < tokens.Count ? DecodeOrRaw(tokens[i + 1].Text) : string.Empty;
 
-                if (IsAbbreviation(name, "Command", 1))
+                if (IsAbbreviation(name, "Command", 1) || name.Equals("cwa", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("CommandWithArgs", StringComparison.OrdinalIgnoreCase))
                     return arguments[Math.Min(arguments.Length, start + text.Length)..];
 
-                if (PowerShellValueOptions.Any(option => IsAbbreviation(name, option, 2)))
+                if (PowerShellValueAliases.Contains(name) || PowerShellValueOptions.Any(option => IsAbbreviation(name, option, 2)))
                     i++; // skip the option's value
 
                 continue;
@@ -174,7 +318,7 @@ public sealed class CommandPolicy
             if (text.StartsWith('-') || text.StartsWith('+'))
             {
                 if (text.Length > 1 && text[0] == '-' && text[1] != '-' && text.Contains('c', StringComparison.Ordinal))
-                    return arguments[Math.Min(arguments.Length, start + text.Length)..];
+                    return PosixCommandText(arguments[Math.Min(arguments.Length, start + text.Length)..].Trim());
 
                 // -o / +o take an option name ("-o pipefail"), which is not a script
                 if (text is "-o" or "+o" or "-O" or "+O")
@@ -187,6 +331,16 @@ public sealed class CommandPolicy
         }
 
         return null;
+    }
+
+    // The one argument that carries the command, without the quotes around it; its own quotes stay.
+    private static string PosixCommandText(string arguments)
+    {
+        if (arguments.Length == 0 || arguments[0] is not ('"' or '\''))
+            return arguments;
+
+        var syntax = arguments[0] == '"' ? ShellSyntax.Arguments : ShellSyntax.Posix;
+        return ShellCommandLine.Split(arguments, syntax) is [var first, ..] ? first.Words[0].Text : string.Empty;
     }
 
     private static bool IsAbbreviation(string name, string parameter, int minimumLength) =>
@@ -240,17 +394,20 @@ public sealed class CommandPolicy
         return tokens;
     }
 
+    private static readonly HashSet<string> ShellHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cmd", "powershell", "pwsh", "bash", "sh", "wsl", "ssh",
+    };
+
+    private static readonly HashSet<string> PowerShellValueAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ep", "w", "wd", "wo", "o", "of", "if", "config", "v",
+    };
+
     // Options that take a value (the token after them is not a script or a command)
     private static readonly string[] PowerShellValueOptions =
     [
         "ExecutionPolicy", "WorkingDirectory", "ConfigurationName", "ConfigurationFile", "OutputFormat", "InputFormat",
         "WindowStyle", "Version", "SettingsFile", "CustomPipeName", "PSConsoleFile", "WorkingDir",
     ];
-
-    private static readonly HashSet<string> ShellHosts = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "cmd", "powershell", "pwsh", "bash", "sh", "wsl",
-    };
-
-    private static readonly char[] CommandSeparators = [' ', '\t', '&', '|', ';', '(', ')', '"', '\''];
 }

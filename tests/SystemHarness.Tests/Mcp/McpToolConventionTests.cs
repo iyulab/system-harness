@@ -784,6 +784,7 @@ public class McpToolConventionTests
             // Safety refusals: the command was not run
             "emergency_stopped", "rate_limited", "outside_safe_zone", "policy_blocked",
             "operator_stop", "operator_locked", "updates_disabled", "protected_path",
+            "denied_by_operator", "approval_required", "approval_denied",
         };
 
         var toolsDir = FindToolsDirectory();
@@ -826,7 +827,7 @@ public class McpToolConventionTests
 
         Assert.True(unknownCodes.Count == 0,
             $"Unknown error codes (add to knownCodes or use existing ones):\n{string.Join("\n", unknownCodes)}");
-        Assert.Equal(31, knownCodes.Count);
+        Assert.Equal(34, knownCodes.Count);
     }
 
     [Fact]

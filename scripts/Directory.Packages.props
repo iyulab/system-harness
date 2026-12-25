@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- The scripts name their own package versions. -->
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+</Project>

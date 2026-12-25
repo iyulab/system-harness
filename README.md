@@ -137,7 +137,9 @@ Download the latest release from [GitHub Releases](https://github.com/iyulab/sys
 
 | Argument | Default | Effect |
 |----------|---------|--------|
-| `--command-policy=default\|none` | `default` | `default` blocks destructive programs (format, shutdown, diskpart, `rm -rf`, `del /s`, ...) in shell commands **and** process starts |
+| `--command-policy=default\|none` | `default` | `default` blocks common destructive commands (format, shutdown, diskpart, recursive deletion, ...) in shell commands **and** process starts |
+| `--deny=<names>` | none | Commands the agent may never run: categories or commands, separated by commas (`--deny=process,file.delete`) |
+| `--require-approval=<names>` | none | Commands that run only after the user approves each call, named the same way (`--require-approval=shell`) |
 | `--rate-limit=N` | off | At most N actions per second; the agent can lower it but not raise or disable it |
 | `--safe-zone=<window>` | off | Input actions only reach this window (title substring or handle); the agent cannot change it |
 | `--stop-hotkey=false` | on | Ctrl+Shift+Escape stops the session (running commands are cancelled, every later action is refused) until the server restarts |
@@ -158,7 +160,7 @@ Download the latest release from [GitHub Releases](https://github.com/iyulab/sys
 
 ### 3 MCP Tools
 
-Instead of 172 individual tool definitions (which consume ~12,000 tokens per API call), commands are accessed through 3 dispatch tools:
+Instead of 172 individual tool definitions (about 16,200 tokens in every API call), commands are accessed through 3 dispatch tools (about 260 tokens; `help` results are read only when asked for). Both numbers come from `dotnet run scripts/measure-tool-tokens.cs`, counted with the `o200k_base` tokenizer:
 
 | Tool | Purpose | Example |
 |------|---------|---------|
@@ -237,7 +239,7 @@ var hwpReplaced = await hwpReader.FindReplaceAsync("document.hwpx", "{{name}}", 
 ```csharp
 using var harness = new WindowsHarness(new HarnessOptions
 {
-    // Block dangerous commands (format, shutdown, rm -rf, etc.)
+    // Refuse common destructive commands (format, shutdown, recursive deletion, ...)
     CommandPolicy = CommandPolicy.CreateDefault(),
 
     // Record all actions for auditing
@@ -247,6 +249,20 @@ using var harness = new WindowsHarness(new HarnessOptions
 // This throws CommandPolicyException:
 await harness.Shell.RunAsync("format", "C: /FS:NTFS");
 ```
+
+`CommandPolicy.CreateDefault()` reads the commands of a line, with their switches in any order, instead of looking for phrases.
+It refuses:
+
+- formatting and partitioning: `format`, `diskpart`, `mkfs`, `fdisk`, `Format-Volume`, `Clear-Disk`, `Initialize-Disk`, `Remove-Partition`; `dd` or `>` onto a raw disk
+- shutdown and restart: `shutdown`, `reboot`, `Stop-Computer`, `Restart-Computer`
+- recursive deletion: `del`/`erase`/`rd`/`rmdir` with `/s`; `Remove-Item` and its aliases (`ri`, `rm`, `rmdir`, `rd`, `del`, `erase`) with `-Recurse` or fed by a recursive listing (`gci -r | ri`); `rm` with `-r` or `-f`
+- `reg delete`
+
+Text in quotes is an argument, not a command (`git commit -m "drop rm -rf"` runs), and so is a bare name after another program (`dotnet format` runs).
+
+**The policy guards against mistakes. It is not a security boundary**: a script, another program or `[IO.Directory]::Delete` deletes
+files without naming any of these commands. To keep an agent from something, forbid the commands that reach it (`--deny`), ask for approval
+(`--require-approval`), or run the agent under an account that cannot do it.
 
 ### Emergency Stop
 
@@ -261,7 +277,8 @@ var stop = new EmergencyStop();
 Every MCP command passes one gate before it runs. A refused command is not run, and the refusal is recorded in the action history:
 
 - **Emergency stop** — `safety.emergency_stop` or the operator hotkey (Ctrl+Shift+Escape) cancels running commands and refuses every later action (`emergency_stopped`). The agent can resume its own stop with `safety.resume`; a hotkey stop holds until the server restarts.
-- **Command policy** — blocked programs in shell commands and process starts are refused (`policy_blocked`), including programs chained inside the command part of a shell host (`cmd /c`, `pwsh -Command` / `-EncodedCommand`, `bash -c`). The arguments a host passes to a script (`pwsh -File run.ps1 format`, `bash run.sh shutdown`) are the script's data and are not read as commands; blocked patterns still apply to the whole line.
+- **Operator rules** — a command named by `--deny` is refused (`denied_by_operator`). One named by `--require-approval` is refused with `approval_required` and writes a request file; the user approves it by setting its `status` to `approved`, and the same call with the same parameters then runs once. A denied call stays refused (`approval_denied`). The rules cover reads as well as actions, never the `safety` commands, and a name the server does not have stops the start. An agent that still has `shell`, `process` or `keyboard` can write the request file itself, so name those too when the approval matters. A rule on `keyboard` or `mouse` also covers `record.replay`.
+- **Command policy** — destructive commands (see [Safety Features](#safety-features)) and blocked programs in shell commands and process starts are refused (`policy_blocked`), including programs chained inside the command part of a shell host (`cmd /c`, `pwsh -Command` / `-EncodedCommand`, `bash -c`). The arguments a host passes to a script (`pwsh -File run.ps1 format`, `bash run.sh shutdown`) are the script's data and are not read as commands; patterns added with `BlockPattern` still apply to the whole line.
 - **Rate limiting** — actions over the limit are refused (`rate_limited`).
 - **Safe zones** — with a zone set, input actions (mouse, keyboard, UI automation, vision clicks, dialogs, window changes) must target the zone window: coordinates inside it (or inside its region), window arguments naming it, keyboard input only while it is in the foreground (`outside_safe_zone`). A zone window that cannot be found refuses the action; commands whose target is only known after they run (`vision.click_text`, `record.replay`) are refused while a zone is set.
 - **Confirmation** — `safety.confirm_before` writes a JSON request the user approves or denies by editing its `status`; the agent polls with `safety.check_confirmation` and has no command to answer its own request.

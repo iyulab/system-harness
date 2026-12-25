@@ -7,11 +7,12 @@ namespace SystemHarness.Mcp;
 /// <summary>
 /// The one place where the safety settings are enforced. Every dispatched command passes through
 /// <see cref="CheckAsync"/> before its handler runs; a non-null result is the refusal returned instead.
-/// Checks, in order: emergency stop, rate limit, the server's own files, safe zone. Command policy is enforced by the shell and
+/// Checks, in order: the operator's forbidden commands, emergency stop, rate limit, the server's own files, safe zone, the
+/// operator's approval (last, so that no approval is spent on a call another check refuses). Command policy is enforced by the shell and
 /// process decorators the harness is built with. Every check fails closed — a zone window that cannot be
 /// found refuses the command rather than letting it through.
 /// </summary>
-public sealed class SafetyGate(EmergencyStop emergencyStop, RateLimiter rateLimiter, SafeZone safeZone, IWindow windows)
+public sealed class SafetyGate(EmergencyStop emergencyStop, RateLimiter rateLimiter, SafeZone safeZone, IWindow windows, OperatorRules? operatorRules = null)
 {
     private const string SafetyCategory = "safety";
 
@@ -53,9 +54,17 @@ public sealed class SafetyGate(EmergencyStop emergencyStop, RateLimiter rateLimi
     {
         ArgumentNullException.ThrowIfNull(command);
 
-        if (!command.IsMutation || command.Category == SafetyCategory)
+        if (command.Category == SafetyCategory)
             return null;
 
+        // The operator may hold back reads too (the clipboard, files).
+        return operatorRules?.CheckDenied(command)
+               ?? (command.IsMutation ? await CheckMutationAsync(command, args, ct) : null)
+               ?? operatorRules?.CheckApproval(command, args);
+    }
+
+    private async Task<string?> CheckMutationAsync(CommandDescriptor command, JsonElement? args, CancellationToken ct)
+    {
         if (emergencyStop.IsTriggered)
             return McpResponse.Error("emergency_stopped",
                 $"Emergency stop is active; '{command.Name}' was not run. " +

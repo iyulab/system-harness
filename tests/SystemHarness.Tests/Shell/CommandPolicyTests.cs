@@ -232,7 +232,7 @@ public class CommandPolicyTests
     [Fact]
     public void CheckViolation_BlockedPattern_MessageContainsPattern()
     {
-        var policy = CommandPolicy.CreateDefault();
+        var policy = new CommandPolicy().BlockPattern(@"reg\s+delete");
         var result = CheckViolation(policy, "reg", "delete HKLM\\Software\\Test");
         Assert.NotNull(result);
         Assert.Contains("pattern", result, StringComparison.OrdinalIgnoreCase);
@@ -325,15 +325,14 @@ public class CommandPolicyTests
     }
 
     [Fact]
-    public void SingleArgRunAsync_BlockedPattern_StillWorks()
+    public void SingleArgRunAsync_RecursiveDeletion_IsNamedInTheMessage()
     {
         var policy = CommandPolicy.CreateDefault();
         var shell = new PolicyEnforcingShell(new WindowsShell(), policy);
 
-        // Pattern-based blocks should still work via the cmd.exe /C fallback
         var ex = Assert.Throws<CommandPolicyException>(
             () => shell.RunAsync("del /S C:\\temp\\*", ct: TestContext.Current.CancellationToken).GetAwaiter().GetResult());
-        Assert.Contains("pattern", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Recursive 'del'", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -410,6 +409,7 @@ public class CommandPolicyTests
     [InlineData("pwsh", "-NoProfile -ExecutionPolicy Bypass -File run.ps1 format")]
     [InlineData("pwsh", "-f run.ps1 shutdown")]
     [InlineData("pwsh", "run.ps1 format")]
+    [InlineData("cmd", "/C run.cmd shutdown")]
     [InlineData("powershell", "-File C:\\plugins\\run.ps1 shutdown")]
     [InlineData("powershell", "run.ps1 format")]
     [InlineData("bash", "run.sh format shutdown")]
@@ -424,7 +424,6 @@ public class CommandPolicyTests
     [InlineData("powershell", "Get-ChildItem; shutdown /s")]
     [InlineData("pwsh", "-ExecutionPolicy Bypass -Command shutdown")]
     [InlineData("cmd", "/c echo hi & format C:")]
-    [InlineData("cmd", "/C run.cmd shutdown")]
     [InlineData("bash", "-c \"ls; shutdown now\"")]
     [InlineData("bash", "-o pipefail -c \"shutdown now\"")]
     [InlineData("sh", "-lc reboot")]
@@ -475,5 +474,173 @@ public class CommandPolicyTests
         return (string?)typeof(CommandPolicy)
             .GetMethod("CheckViolation", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
             .Invoke(policy, [program, arguments]);
+    }
+
+    // --- The default policy reads commands and switches, not phrases ---
+
+    private static string? Default(string command) =>
+        (string?)typeof(CommandPolicy)
+            .GetMethod("CheckLine", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(CommandPolicy.CreateDefault(), [command]);
+
+    [Theory]
+    [InlineData("del /s c:\\x")]
+    [InlineData("del /q /s c:\\x")]
+    [InlineData("del c:\\x\\* /f /s")]
+    [InlineData("del/s/q c:\\x")]
+    [InlineData("del c:\\x\\*/s")]
+    [InlineData("erase /q /s c:\\x")]
+    [InlineData("rd /q /s c:\\x")]
+    [InlineData("rd c:\\x /s /q")]
+    [InlineData("rd/s/q c:\\x")]
+    [InlineData("rmdir /s /q c:\\x")]
+    [InlineData("rmdir /q/s c:\\x")]
+    [InlineData("RMDIR /S c:\\x")]
+    [InlineData("@rd /s x")]
+    [InlineData("r^d /s x")]
+    [InlineData("echo hi & rd /q /s x")]
+    [InlineData("if exist x rd /q /s x")]
+    [InlineData("for /d %i in (*) do rd /q /s %i")]
+    [InlineData("(rd /q /s x)")]
+    [InlineData("\"rd /q /s x\"")]
+    [InlineData("\"\"c:\\a b\\x.exe\" & rd /q /s x\"")]
+    [InlineData("cmd /d /c \"rd /q /s x\"")]
+    [InlineData("start \"\" /wait shutdown /s")]
+    [InlineData("powershell -Command \"Remove-Item x -Recurse -Force\"")]
+    [InlineData("powershell -NoProfile -Command Remove-Item -Force -Recurse x")]
+    [InlineData("pwsh -c \"ri x -r\"")]
+    [InlineData("pwsh -c \"rm x -rec -fo\"")]
+    [InlineData("pwsh -c \"rmdir x -Recurse\"")]
+    [InlineData("pwsh -c \"del x -Recurse:$true\"")]
+    [InlineData("pwsh -c \"rd x -Recurse\"")]
+    [InlineData("pwsh -c \"erase -Path x -Recurse\"")]
+    [InlineData("pwsh -c \"& { Remove-Item x -Recurse }\"")]
+    [InlineData("pwsh -c \"Remove-It`em x -Recurse\"")]
+    [InlineData("pwsh -c \"& 'Remove-Item' x -Recurse\"")]
+    [InlineData("pwsh -c \"$r = Remove-Item x -Recurse\"")]
+    [InlineData("pwsh -c \"Get-ChildItem x -Recurse | Remove-Item -Force\"")]
+    [InlineData("pwsh -c \"gci x -r | ForEach-Object { Remove-Item $_ }\"")]
+    [InlineData("pwsh -c \"Format-Volume -DriveLetter D\"")]
+    [InlineData("pwsh -c \"Get-Disk 1 | Clear-Disk -RemoveData\"")]
+    [InlineData("pwsh -c \"Remove-Partition -DriveLetter D\"")]
+    [InlineData("pwsh -c \"Restart-Computer\"")]
+    [InlineData("bash -c \"rm -r x\"")]
+    [InlineData("bash -c \"rm --recursive x\"")]
+    [InlineData("bash -c 'cd x; rm -rf y'")]
+    [InlineData("bash -c \"sudo rm -fr x\"")]
+    [InlineData("wsl -d Ubuntu rm -rf x")]
+    [InlineData("ssh host \"rm -rf x\"")]
+    [InlineData("docker run alpine rm -rf /data")]
+    [InlineData("reg.exe delete HKCU\\x /f")]
+    [InlineData("pwsh -ep bypass -c \"Remove-Item x -Recurse -Force\"")]
+    [InlineData("powershell -ep bypass -w hidden -c \"Restart-Computer\"")]
+    [InlineData("powershell -Command \"Remove-Item (Join-Path $dir 'bin') -Recurse -Force\"")]
+    [InlineData("pwsh -c \"Remove-Item ${env:TEMP}\\x -Recurse\"")]
+    [InlineData("rd C:\\data\\{1234}\\x /s /q")]
+    [InlineData("del C:\\logs\\a(1)\\* /s")]
+    [InlineData("pwsh -c \"gci x -r | sort { $_.FullName.Length } -Descending | ri\"")]
+    [InlineData("pwsh -c \"gci x -r 2>&1 | ri\"")]
+    [InlineData("pwsh -c \"(gci x -r) | ri\"")]
+    [InlineData("start \"\" \"C:\\Windows\\System32\\shutdown.exe\" /s")]
+    [InlineData("call \"C:\\Windows\\System32\\format.com\" D:")]
+    [InlineData("powershell -c \"Start-Process 'shutdown' -ArgumentList '/s'\"")]
+    [InlineData("shutdown/r/t 0")]
+    [InlineData("format/q D:")]
+    [InlineData("cmd /d/c \"shutdown /s\"")]
+    [InlineData("cmd/c shutdown /s")]
+    [InlineData("if not exist x shutdown /s")]
+    [InlineData("if \"%a%\"==\"b\" shutdown /s")]
+    [InlineData("if 1 EQU 1 shutdown /s")]
+    [InlineData("bash -c \"sudo -u root shutdown now\"")]
+    [InlineData("forfiles /p x /c \"cmd /c rd /s /q @path\"")]
+    [InlineData("pwsh -c \"iex 'Remove-Item x -Recurse'\"")]
+    [InlineData("bash -c \"if true; then rm -rf x; fi\"")]
+    [InlineData("bash -c \"find . -name x -exec rm -rf {} +\"")]
+    [InlineData("bash -c \"X=1 rm -rf x\"")]
+    [InlineData("docker exec web rm -rf /data")]
+    [InlineData("ssh -p 22 host shutdown now")]
+    [InlineData("for /f %i in (list.txt) do rd /s /q %i")]
+    [InlineData("pwsh -c \"if ($x) { Remove-Item x -Recurse }\"")]
+    [InlineData("pwsh -c \"Get-ChildItem x -Recurse |\nRemove-Item -Force\"")]
+    public void DefaultPolicy_BlocksADeletion_HoweverItIsWritten(string command) => Assert.NotNull(Default(command));
+
+    [Theory]
+    [InlineData("del c:\\x\\a.txt")]
+    [InlineData("del /q c:\\x\\s")]
+    [InlineData("del c:/data/s")]
+    [InlineData("rd c:\\empty")]
+    [InlineData("dir /s c:\\x")]
+    [InlineData("dotnet format --verify-no-changes")]
+    [InlineData("git commit -m \"stop calling rm -rf and format\"")]
+    [InlineData("findstr /s \"rd /s /q\" *.cmd")]
+    [InlineData("echo \"shutdown\"")]
+    [InlineData("reg query HKCU\\Software\\delete")]
+    [InlineData("pwsh -c \"Remove-Item x\"")]
+    [InlineData("pwsh -c \"Get-ChildItem x -Recurse; Remove-Item y\"")]
+    [InlineData("pwsh -c \"Get-ChildItem x -Recurse | Select-Object Name\"")]
+    [InlineData("pwsh -c \"Write-Output 'Remove-Item x -Recurse'\"")]
+    [InlineData("pwsh -c \"Get-Date | Format-List\"")]
+    [InlineData("pwsh -File clean.ps1 -Recurse")]
+    [InlineData("bash -c \"rm x.txt\"")]
+    [InlineData("robocopy a b /s")]
+    [InlineData("del a.tmp & dir /s")]
+    [InlineData("del old.log && robocopy a b /s")]
+    [InlineData("rd build & xcopy a b /s /e")]
+    [InlineData("bash -c 'git commit -m \"remove rm -rf\"'")]
+    [InlineData("wsl git commit -m \"fix: format dates\"")]
+    [InlineData("ssh host grep -r \"shutdown\" /etc")]
+    [InlineData("pwsh -c \"rm x.txt -ErrorAction SilentlyContinue\"")]
+    [InlineData("pwsh -c \"rm x.txt -Force -Verbose\"")]
+    [InlineData("call npm run format")]
+    [InlineData("bash -c \"CI=true npm run format\"")]
+    [InlineData("pwsh -c \"$out = dotnet format\"")]
+    [InlineData("if exist x npm run format")]
+    [InlineData("docker rm -f web")]
+    [InlineData("git rm -r --cached bin")]
+    [InlineData("docker compose rm -f web")]
+    [InlineData("format/run.cmd")]
+    [InlineData("pwsh -c \"Get-ChildItem x -Recurse | Where-Object { $_.Length -gt 1 }; Remove-Item y\"")]
+    [InlineData("")]
+    public void DefaultPolicy_AllowsWhatOnlyLooksLikeADeletion(string command) => Assert.Null(Default(command));
+
+    [Theory]
+    [InlineData("rmdir", "/q /s c:\\x")]
+    [InlineData("git", "commit -m \"rm -rf\"")]
+    public void DefaultPolicy_ReadsAProgramsArgumentsTheSameWay(string program, string arguments) =>
+        Assert.Equal(program == "git", CheckViolation(CommandPolicy.CreateDefault(), program, arguments) is null);
+
+    [Theory]
+    [InlineData("\"")]
+    [InlineData("\"\" \"\"")]
+    [InlineData("a\0b<>|?*")]
+    [InlineData("rd ^")]
+    [InlineData("pwsh -c \"(((({{{{\"")]
+    public void DefaultPolicy_ReadsOddInputWithoutFailing(string command) => Default(command);
+
+    [Fact]
+    public void DefaultPolicy_ReadsLongNestedInputInTime()
+    {
+        var nested = string.Concat(Enumerable.Repeat("a(b{", 20_000));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        Default($"pwsh -c {nested}");
+        Default(string.Concat(Enumerable.Repeat("sudo ", 20_000)));
+        Default(string.Concat(Enumerable.Repeat("a & ", 20_000)));
+        Default("git " + string.Concat(Enumerable.Repeat("rm -r ", 20_000)));
+        Default(string.Concat(Enumerable.Repeat(":(){ ", 20_000)));
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"took {watch.Elapsed}");
+    }
+
+    [Fact]
+    public void AnEmptyPolicy_BlocksNoDeletion() =>
+        Assert.Null(CheckViolation(new CommandPolicy(), "cmd.exe", "/C rd /s /q x"));
+
+    [Fact]
+    public void DefaultPolicy_ReadsAnEncodedCommand()
+    {
+        var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes("Remove-Item x -Force -Recurse"));
+
+        Assert.NotNull(Default($"powershell -enc {encoded}"));
     }
 }

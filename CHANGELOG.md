@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **The MCP server's operator can forbid commands or ask for approval.** `--deny=<names>` refuses categories or commands (`denied_by_operator`); `--require-approval=<names>` lets each call run once after the user approved its request file (`approval_required`, `approval_denied`). Both cover reads as well as actions, never the `safety` commands, and an unknown name stops the start.
+- **`scripts/measure-tool-tokens.cs` measures what the tool definitions cost a model.** 172 single tools take about 16,200 tokens (the README said about 12,000), the three dispatch tools about 260.
+
+### Security
+- **Breaking: `CommandPolicy.CreateDefault()` recognises recursive deletion however its switches are written.** It looked for the phrases `del /s` and `rd /s /q`, so `del /q /s`, `rd /q /s`, `rmdir /s /q`, `rd/s/q` and every PowerShell deletion ran. It now reads the commands of a line and their switches: `del`, `erase`, `rd` and `rmdir` with `/s` in any place, `Remove-Item` and its aliases with `-Recurse` (also abbreviated, or fed by a recursive listing), and the PowerShell disk and power commands (`Format-Volume`, `Clear-Disk`, `Initialize-Disk`, `Remove-Partition`, `Stop-Computer`, `Restart-Computer`). `rd /s` without `/q` is refused too. Migration: a caller that needs one of these builds its own policy from `new CommandPolicy()`.
+- **The default policy no longer reads arguments as commands.** Text in quotes (`git commit -m "drop rm -rf"`) and a bare name after another program (`dotnet format`, `run.cmd shutdown`) were refused. The README now says what the policy is: a guard against mistakes, not a security boundary.
+
 ### Changed
 - **Built with the .NET 11 SDK; the packages still target `net10.0`.** The rewrites its analyzers asked for change no behaviour: `JsonElement.Parse` instead of `JsonDocument.Parse(...).RootElement` in the MCP tool dispatcher (the parsed document is no longer left undisposed).
 

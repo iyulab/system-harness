@@ -20,6 +20,7 @@ var autoUpdate = config.GetValue("auto-update", false);
 var commandPolicy = config.GetValue("command-policy", "default");
 var operatorRateLimit = config.GetValue("rate-limit", 0);
 var operatorZone = config.GetValue<string?>("safe-zone", null);
+var operatorRules = OperatorRules.FromArguments(args);
 var stopHotkey = config.GetValue("stop-hotkey", true);
 
 // Apply a staged update before anything else (rename .update -> exe) — only when updates are enabled
@@ -63,6 +64,7 @@ builder.Services.AddSingleton(_ =>
         zone.SetByOperator(operatorZone);
     return zone;
 });
+builder.Services.AddSingleton(operatorRules);
 builder.Services.AddSingleton<SafetyGate>();
 
 // Register auto-updater
@@ -116,7 +118,9 @@ builder.Services
 
             Mutations can be refused before they run: emergency_stopped (an emergency stop is active),
             rate_limited, outside_safe_zone (see safety.set_zone), policy_blocked (the command policy
-            blocks that program). A refusal means nothing was done.
+            blocks that command), denied_by_operator, approval_required (the user must approve this call:
+            the message names the request; make the same call again once it is approved), approval_denied.
+            A refusal means nothing was done.
             """;
     })
     .WithStdioServerTransport()
@@ -127,6 +131,7 @@ var app = builder.Build();
 // Build command registry from all tool classes
 var registry = app.Services.GetRequiredService<CommandRegistry>();
 CommandRegistrar.RegisterAll(registry, app.Services);
+operatorRules.Validate(registry);
 
 // An emergency stop also stops every running monitor
 var emergencyStop = app.Services.GetRequiredService<EmergencyStop>();

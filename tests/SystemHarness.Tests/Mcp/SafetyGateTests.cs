@@ -44,6 +44,128 @@ public class SafetyGateTests : IDisposable
         _stop.Dispose();
     }
 
+    // --- Operator rules ---
+
+    private DispatchTools Ruled(string? deny = null, string? requireApproval = null) =>
+        new(_registry, new SafetyGate(_stop, _rate, _zone, _windows, new OperatorRules(deny, requireApproval)), _stop);
+
+    private static string RequestFile(string response)
+    {
+        var message = JsonElement.Parse(response).GetRawText().Replace("\\u0027", "'", StringComparison.Ordinal);
+        var id = System.Text.RegularExpressions.Regex.Match(message, "with id '([0-9a-f]{8})'").Groups[1].Value;
+        return ConfirmationManager.Check(id).FilePath;
+    }
+
+    private static void Answer(string response, string status)
+    {
+        var file = RequestFile(response);
+        File.WriteAllText(file, File.ReadAllText(file).Replace("\"pending\"", $"\"{status}\"", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("file")]
+    [InlineData("file.write")]
+    [InlineData("mouse, FILE.write")]
+    public async Task Deny_RefusesTheCategoryOrTheCommand(string deny)
+    {
+        var dispatch = Ruled(deny);
+
+        AssertRefused(await dispatch.DoAsync("file.write", null, TestContext.Current.CancellationToken), "denied_by_operator");
+        AssertOk(await dispatch.DoAsync("window.close", """{"titleOrHandle":"Notepad"}""", TestContext.Current.CancellationToken));
+        Assert.Equal(0, Calls("file.write"));
+    }
+
+    [Fact]
+    public async Task Deny_HoldsBackAReadToo_ButNeverTheSafetyCommands()
+    {
+        var dispatch = Ruled(deny: "window,safety");
+
+        AssertRefused(await dispatch.GetAsync("window.list", null, TestContext.Current.CancellationToken), "denied_by_operator");
+        AssertOk(await dispatch.DoAsync("safety.resume", null, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task RequireApproval_RunsTheApprovedCallOnce()
+    {
+        var dispatch = Ruled(requireApproval: "file.write");
+        const string Args = """{"path":"a.txt"}""";
+
+        var asked = await dispatch.DoAsync("file.write", Args, TestContext.Current.CancellationToken);
+        AssertRefused(asked, "approval_required");
+        AssertRefused(await dispatch.DoAsync("file.write", Args, TestContext.Current.CancellationToken), "approval_required");
+        Assert.Equal(0, Calls("file.write"));
+
+        Answer(asked, "approved");
+
+        // Another call is not the approved one
+        AssertRefused(await dispatch.DoAsync("file.write", """{"path":"b.txt"}""", TestContext.Current.CancellationToken), "approval_required");
+        AssertOk(await dispatch.DoAsync("file.write", Args, TestContext.Current.CancellationToken));
+        AssertRefused(await dispatch.DoAsync("file.write", Args, TestContext.Current.CancellationToken), "approval_required");
+        Assert.Equal(1, Calls("file.write"));
+    }
+
+    [Fact]
+    public async Task RequireApproval_ADeniedCallStaysRefused()
+    {
+        var dispatch = Ruled(requireApproval: "file");
+
+        Answer(await dispatch.DoAsync("file.write", null, TestContext.Current.CancellationToken), "denied");
+
+        AssertRefused(await dispatch.DoAsync("file.write", null, TestContext.Current.CancellationToken), "approval_denied");
+        Assert.Equal(0, Calls("file.write"));
+    }
+
+    [Fact]
+    public async Task RequireApproval_IsNotSpentOnACallAnotherCheckRefuses()
+    {
+        var dispatch = Ruled(requireApproval: "file");
+        Answer(await dispatch.DoAsync("file.write", null, TestContext.Current.CancellationToken), "approved");
+
+        _stop.Trigger(EmergencyStopSource.Agent);
+        AssertRefused(await dispatch.DoAsync("file.write", null, TestContext.Current.CancellationToken), "emergency_stopped");
+        _stop.Reset();
+
+        AssertOk(await dispatch.DoAsync("file.write", null, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public void OperatorRules_RejectANameTheServerDoesNotHave_AndTheSafetyCommands()
+    {
+        new OperatorRules("file, window.close", "keyboard").Validate(_registry);
+
+        Assert.Throws<ArgumentException>(() => new OperatorRules("fiel").Validate(_registry));
+        Assert.Throws<ArgumentException>(() => new OperatorRules(null, "safety").Validate(_registry));
+        Assert.Throws<ArgumentException>(() => new OperatorRules("safety.resume").Validate(_registry));
+    }
+
+    [Fact]
+    public async Task Deny_OnInput_CoversAReplayOfIt()
+    {
+        Register("record.replay", "record");
+
+        AssertRefused(await Ruled(deny: "keyboard").DoAsync("record.replay", null, TestContext.Current.CancellationToken), "denied_by_operator");
+        AssertRefused(await Ruled(requireApproval: "mouse.click").DoAsync("record.replay", null, TestContext.Current.CancellationToken), "approval_required");
+        AssertOk(await Ruled(deny: "file").DoAsync("record.replay", null, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public void OperatorRules_FromArguments_AddsUpARepeatedOption()
+    {
+        var rules = OperatorRules.FromArguments(["--deny=shell", "--rate-limit=5", "--deny", "process,file.delete", "--require-approval=mouse"]);
+
+        Assert.Equal(["file.delete", "process", "shell"], rules.Denied.Order());
+        Assert.Equal(["mouse"], rules.ApprovalRequired);
+        Assert.Empty(OperatorRules.FromArguments([]).Denied);
+    }
+
+    [Theory]
+    [InlineData("--deny")]
+    [InlineData("--deny=")]
+    [InlineData("--deny", "shell,", "process")]
+    [InlineData("--require-approval", "--rate-limit=5")]
+    public void OperatorRules_FromArguments_RejectsWhatWouldLeaveACommandOpen(params string[] args) =>
+        Assert.Throws<ArgumentException>(() => OperatorRules.FromArguments(args));
+
     // --- Emergency stop ---
 
     [Fact]
